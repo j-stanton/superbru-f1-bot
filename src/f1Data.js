@@ -1,94 +1,55 @@
 // src/f1Data.js
-// Fetches all F1 data exclusively from the OpenF1 API (https://api.openf1.org)
+// Reads F1 data from the local MySQL store instead of calling OpenF1 live.
+// The store is populated by scripts/importSeason.js (once-off backfill) and
+// scripts/syncResults.js (run after each practice/qualifying/race completes).
+//
+// The exported shape of collectRaceWeekendData() is unchanged from the old
+// API-driven version, so predictor.js / index.js need no changes.
 
-const OPENF1_BASE = 'https://api.openf1.org/v1';
-
-// ---------------------------------------------------------------------------
-// RATE-LIMIT SAFE FETCH — 600ms minimum gap, retries on 429
-// ---------------------------------------------------------------------------
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-let lastRequestTime = 0;
-const MIN_GAP_MS = 600;
-
-async function ofetch(path, retries = 3) {
-  const now = Date.now();
-  const gap = now - lastRequestTime;
-  if (gap < MIN_GAP_MS) await delay(MIN_GAP_MS - gap);
-  lastRequestTime = Date.now();
-
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    try {
-      const res = await fetch(`${OPENF1_BASE}${path}`);
-      if (res.status === 429) {
-        const wait = attempt * 2000;
-        console.warn(`   ⏳ Rate limited — waiting ${wait / 1000}s (retry ${attempt}/${retries})...`);
-        await delay(wait);
-        lastRequestTime = Date.now();
-        continue;
-      }
-      if (!res.ok) throw new Error(`OpenF1 ${path} → HTTP ${res.status}`);
-      return await res.json();
-    } catch (e) {
-      if (attempt === retries) throw e;
-      await delay(1000 * attempt);
-      lastRequestTime = Date.now();
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// DRIVERS — number → info map for a session
-// ---------------------------------------------------------------------------
-async function getDriverMap(sessionKey) {
-  try {
-    const drivers = await ofetch(`/drivers?session_key=${sessionKey}`);
-    const map = {};
-    drivers.forEach(d => { map[d.driver_number] = d; });
-    return map;
-  } catch (e) {
-    console.warn('   Could not fetch driver list:', e.message);
-    return {};
-  }
-}
+import { query } from './db.js';
+import { fromMysqlDateTime } from './dateUtils.js';
 
 function formatTime(seconds) {
-  if (!seconds) return 'N/A';
+  if (seconds == null) return 'N/A';
   const m = Math.floor(seconds / 60);
   const s = (seconds % 60).toFixed(3).padStart(6, '0');
   return `${m}:${s}`;
 }
 
 // ---------------------------------------------------------------------------
-// RANKED RESULTS — uses /session_result (works for race, qualifying, practice)
+// RANKED RESULTS — joins session_results + drivers for one session
 // ---------------------------------------------------------------------------
-async function getRankedResults(sessionKey, sessionName = '') {
-  const [results, driverMap] = await Promise.all([
-    ofetch(`/session_result?session_key=${sessionKey}`),
-    getDriverMap(sessionKey),
-  ]);
+async function getRankedResults(sessionKey) {
+  const rows = await query(
+    `SELECT sr.position, sr.driver_number, sr.duration_seconds, sr.q1_seconds, sr.q2_seconds, sr.q3_seconds,
+            s.session_name, d.first_name, d.last_name, d.team_name
+     FROM session_results sr
+     JOIN sessions s ON s.session_key = sr.session_key
+     LEFT JOIN drivers d ON d.driver_number = sr.driver_number AND d.year = sr.year
+     WHERE sr.session_key = ?
+     ORDER BY sr.position ASC`,
+    [sessionKey]
+  );
 
-  return results
-    .filter(r => r.position != null)
-    .sort((a, b) => a.position - b.position)
-    .map(r => {
-      const d = driverMap[r.driver_number] || {};
-      // qualifying duration is [Q1, Q2, Q3] array; pick the deepest non-null round
-      let lapTime = 'N/A';
-      if (Array.isArray(r.duration)) {
-        const best = [...r.duration].reverse().find(Boolean);
-        lapTime = best ? formatTime(best) : 'N/A';
-      } else if (r.duration) {
-        lapTime = formatTime(r.duration);
-      }
-      return {
-        position    : r.position,
-        driverNumber: r.driver_number,
-        driverName  : `${d.first_name || ''} ${d.last_name || ''}`.trim() || `#${r.driver_number}`,
-        teamName    : d.team_name || 'Unknown',
-        lapTime,
-        sessionName,
-      };
-    });
+  return rows.map(r => {
+    // qualifying stores Q1/Q2/Q3 separately; pick the deepest non-null round
+    let lapTime = 'N/A';
+    if (r.q1_seconds != null || r.q2_seconds != null || r.q3_seconds != null) {
+      const best = [r.q3_seconds, r.q2_seconds, r.q1_seconds].find(v => v != null);
+      lapTime = best != null ? formatTime(Number(best)) : 'N/A';
+    } else if (r.duration_seconds != null) {
+      lapTime = formatTime(Number(r.duration_seconds));
+    }
+
+    return {
+      position    : r.position,
+      driverNumber: r.driver_number,
+      driverName  : `${r.first_name || ''} ${r.last_name || ''}`.trim() || `#${r.driver_number}`,
+      teamName    : r.team_name || 'Unknown',
+      lapTime,
+      sessionName : r.session_name,
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -98,20 +59,27 @@ export async function getCurrentRaceWeekend() {
   const year = new Date().getFullYear();
   const now  = new Date();
 
-  const sessions = await ofetch(`/sessions?year=${year}&session_type=Race`);
+  const sessions = await query(
+    `SELECT s.session_key, s.meeting_key, s.circuit_key, s.date_start,
+            c.short_name AS circuit_name, c.location, c.country_name
+     FROM sessions s
+     JOIN circuits c ON c.circuit_key = s.circuit_key
+     WHERE s.session_type = 'Race' AND s.year = ?
+     ORDER BY s.date_start ASC`,
+    [year]
+  );
+
   if (!sessions || sessions.length === 0) {
-    throw new Error('No race sessions found for current year via OpenF1');
+    throw new Error(`No race sessions found for ${year} in the local database — run "node scripts/importSeason.js ${year}" first`);
   }
 
-  sessions.sort((a, b) => new Date(a.date_start) - new Date(b.date_start));
-
-  const upcoming = sessions.filter(s => new Date(s.date_start) > now);
+  const upcoming = sessions.filter(s => fromMysqlDateTime(s.date_start) > now);
   const target   = upcoming.length > 0 ? upcoming[0] : sessions[sessions.length - 1];
 
   return {
-    circuitName : target.circuit_short_name || target.location || 'Unknown Circuit',
+    circuitName : target.circuit_name || target.location || 'Unknown Circuit',
     circuitKey  : target.circuit_key,
-    country     : target.country_name || target.country_code || 'Unknown',
+    country     : target.country_name || 'Unknown',
     meetingKey  : target.meeting_key,
     sessionKey  : target.session_key,
     dateStart   : target.date_start,
@@ -120,76 +88,150 @@ export async function getCurrentRaceWeekend() {
 }
 
 // ---------------------------------------------------------------------------
+// RACE WEEKEND BY MEETING KEY — for selecting a specific past/future weekend
+// ---------------------------------------------------------------------------
+async function getRaceWeekendByKey(meetingKey) {
+  const rows = await query(
+    `SELECT s.session_key, s.meeting_key, s.circuit_key, s.date_start, s.year,
+            c.short_name AS circuit_name, c.location, c.country_name
+     FROM sessions s
+     JOIN circuits c ON c.circuit_key = s.circuit_key
+     WHERE s.session_type = 'Race' AND s.meeting_key = ?
+     LIMIT 1`,
+    [meetingKey]
+  );
+
+  if (!rows || rows.length === 0) {
+    throw new Error(`No Race session found for meeting_key ${meetingKey}`);
+  }
+
+  const target = rows[0];
+  return {
+    circuitName : target.circuit_name || target.location || 'Unknown Circuit',
+    circuitKey  : target.circuit_key,
+    country     : target.country_name || 'Unknown',
+    meetingKey  : target.meeting_key,
+    sessionKey  : target.session_key,
+    dateStart   : target.date_start,
+    year        : target.year,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// ALL RACE WEEKENDS FOR A YEAR — for the frontend weekend selector
+// ---------------------------------------------------------------------------
+export async function getRaceWeekends(year) {
+  const rows = await query(
+    `SELECT m.meeting_key, m.circuit_key, m.country_name, m.date_start,
+            c.short_name AS circuit_name, c.location,
+            COUNT(sr.session_key) AS sessions_with_results
+     FROM meetings m
+     JOIN circuits c ON c.circuit_key = m.circuit_key
+     LEFT JOIN sessions s ON s.meeting_key = m.meeting_key
+     LEFT JOIN session_results sr ON sr.session_key = s.session_key
+     WHERE m.year = ?
+     GROUP BY m.meeting_key, m.circuit_key, m.country_name, m.date_start,
+              c.short_name, c.location
+     ORDER BY m.date_start ASC`,
+    [year]
+  );
+
+  return rows.map(r => ({
+    meetingKey  : r.meeting_key,
+    circuitKey  : r.circuit_key,
+    countryName : r.country_name,
+    circuitName : r.circuit_name || r.location || 'Unknown Circuit',
+    dateStart   : r.date_start,
+    hasData     : Number(r.sessions_with_results) > 0,
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// WEEKEND DETAIL — all sessions + results for the data browser
+// ---------------------------------------------------------------------------
+export async function getWeekendDetail(meetingKey) {
+  const sessions = await query(
+    `SELECT s.session_key, s.session_type, s.session_name, s.date_start, s.date_end
+     FROM sessions s
+     WHERE s.meeting_key = ?
+     ORDER BY s.date_start ASC`,
+    [meetingKey]
+  );
+
+  const result = [];
+  for (const s of sessions) {
+    const results = await getRankedResults(s.session_key);
+    result.push({
+      sessionKey  : s.session_key,
+      sessionType : s.session_type,
+      sessionName : s.session_name,
+      dateStart   : s.date_start,
+      dateEnd     : s.date_end,
+      results,
+    });
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
 // WEEKEND SESSIONS — practice + qualifying for this meeting
 // ---------------------------------------------------------------------------
 async function getWeekendSessions(meetingKey) {
   if (!meetingKey) return { practice: [], qualifying: null };
 
-  try {
-    const sessions = await ofetch(`/sessions?meeting_key=${meetingKey}`);
-    const now = new Date();
-    const completed = sessions.filter(s => new Date(s.date_end) < now);
+  const now = new Date();
+  const sessions = await query(
+    `SELECT session_key, session_type, session_name, date_start, date_end
+     FROM sessions
+     WHERE meeting_key = ?
+     ORDER BY date_start ASC`,
+    [meetingKey]
+  );
 
-    const practiceSessions = completed
-      .filter(s => s.session_type === 'Practice')
-      .sort((a, b) => new Date(a.date_start) - new Date(b.date_start));
+  const completed = sessions.filter(s => fromMysqlDateTime(s.date_end) < now);
 
-    const qualifyingSession = completed
-      .filter(s => s.session_type === 'Qualifying')
-      .sort((a, b) => new Date(b.date_start) - new Date(a.date_start))[0] || null;
+  const practiceSessions = completed.filter(s => s.session_type === 'Practice');
+  const qualifyingSession = completed
+    .filter(s => s.session_type === 'Qualifying')
+    .sort((a, b) => fromMysqlDateTime(b.date_start) - fromMysqlDateTime(a.date_start))[0] || null;
 
-    const practice = [];
-    for (const s of practiceSessions) {
-      try {
-        const ranked = await getRankedResults(s.session_key, s.session_name);
-        if (ranked.length > 0) practice.push({ sessionName: s.session_name, drivers: ranked });
-      } catch (e) {
-        console.warn(`   Skipping ${s.session_name}:`, e.message);
-      }
-    }
-
-    let qualifying = null;
-    if (qualifyingSession) {
-      try {
-        const ranked = await getRankedResults(qualifyingSession.session_key, qualifyingSession.session_name);
-        if (ranked.length > 0) qualifying = { sessionName: qualifyingSession.session_name, drivers: ranked };
-      } catch (e) {
-        console.warn('   Skipping qualifying:', e.message);
-      }
-    }
-
-    return { practice, qualifying };
-  } catch (e) {
-    console.warn('   Could not fetch weekend sessions:', e.message);
-    return { practice: [], qualifying: null };
+  const practice = [];
+  for (const s of practiceSessions) {
+    const ranked = await getRankedResults(s.session_key);
+    if (ranked.length > 0) practice.push({ sessionName: s.session_name, drivers: ranked });
   }
+
+  let qualifying = null;
+  if (qualifyingSession) {
+    const ranked = await getRankedResults(qualifyingSession.session_key);
+    if (ranked.length > 0) qualifying = { sessionName: qualifyingSession.session_name, drivers: ranked };
+  }
+
+  return { practice, qualifying };
 }
 
 // ---------------------------------------------------------------------------
 // HISTORICAL RACE RESULTS — last 2 available years at this circuit
 // ---------------------------------------------------------------------------
 async function getHistoricalRaces(circuitKey, currentYear) {
-  const results = [];
   const yearsToCheck = [currentYear - 1, currentYear - 2].filter(y => y >= 2023);
+  if (yearsToCheck.length === 0) return [];
 
-  for (const year of yearsToCheck) {
-    try {
-      const sessions = await ofetch(`/sessions?year=${year}&circuit_key=${circuitKey}&session_type=Race`);
-      if (!sessions || sessions.length === 0) continue;
+  const sessions = await query(
+    `SELECT s.session_key, s.year, c.short_name AS circuit_name
+     FROM sessions s
+     JOIN circuits c ON c.circuit_key = s.circuit_key
+     WHERE s.circuit_key = ? AND s.session_type = 'Race' AND s.year IN (?)
+     ORDER BY s.year DESC`,
+    [circuitKey, yearsToCheck]
+  );
 
-      const session = sessions[0];
-      const ranked  = await getRankedResults(session.session_key);
-      const top10   = ranked.slice(0, 10);
-
-      if (top10.length > 0) {
-        results.push({
-          year,
-          circuitName: session.circuit_short_name || String(circuitKey),
-          top10,
-        });
-      }
-    } catch (e) {
-      console.warn(`   Skipping historical ${year} at circuit ${circuitKey}:`, e.message);
+  const results = [];
+  for (const session of sessions) {
+    const ranked = await getRankedResults(session.session_key);
+    const top10  = ranked.slice(0, 10);
+    if (top10.length > 0) {
+      results.push({ year: session.year, circuitName: session.circuit_name || String(circuitKey), top10 });
     }
   }
 
@@ -200,88 +242,80 @@ async function getHistoricalRaces(circuitKey, currentYear) {
 // RECENT RACES — last N completed races this season, excluding current weekend
 // ---------------------------------------------------------------------------
 async function getRecentRaces(currentMeetingKey, year, count = 3) {
-  try {
-    const sessions = await ofetch(`/sessions?year=${year}&session_type=Race`);
-    if (!sessions || sessions.length === 0) return [];
+  const now = new Date();
 
-    const now  = new Date();
-    const past = sessions
-      .filter(s => new Date(s.date_end) < now && s.meeting_key !== currentMeetingKey)
-      .sort((a, b) => new Date(b.date_end) - new Date(a.date_end))
-      .slice(0, count);
+  const sessions = await query(
+    `SELECT s.session_key, s.date_start, s.date_end,
+            c.short_name AS circuit_name, c.location, c.country_name
+     FROM sessions s
+     JOIN circuits c ON c.circuit_key = s.circuit_key
+     WHERE s.session_type = 'Race' AND s.year = ? AND s.meeting_key != ?
+     ORDER BY s.date_end DESC`,
+    [year, currentMeetingKey]
+  );
 
-    const results = [];
-    for (const session of past) {
-      try {
-        const ranked = await getRankedResults(session.session_key);
-        const top10 = ranked.slice(0, 10);
-        if (top10.length > 0) {
-          results.push({
-            raceName   : `${session.country_name || ''} GP`.trim(),
-            circuitName: session.circuit_short_name || session.location,
-            date       : session.date_start.slice(0, 10),
-            top10,
-          });
-        }
-      } catch (e) {
-        console.warn(`   Skipping ${session.country_name} GP:`, e.message);
-      }
-    }
+  const past = sessions.filter(s => fromMysqlDateTime(s.date_end) < now).slice(0, count);
 
-    return results;
-  } catch (e) {
-    console.warn('   Could not fetch recent races:', e.message);
-    return [];
-  }
-}
-
-// ---------------------------------------------------------------------------
-// DRIVER STANDINGS — from /championship_drivers on the latest completed race
-// ---------------------------------------------------------------------------
-async function getDriverStandings(year) {
-  try {
-    const sessions = await ofetch(`/sessions?year=${year}&session_type=Race`);
-    if (!sessions || sessions.length === 0) return [];
-
-    const now  = new Date();
-    const past = sessions
-      .filter(s => new Date(s.date_end) < now)
-      .sort((a, b) => new Date(b.date_end) - new Date(a.date_end));
-
-    if (past.length === 0) return [];
-
-    const latestSessionKey = past[0].session_key;
-    const [standings, driverMap] = await Promise.all([
-      ofetch(`/championship_drivers?session_key=${latestSessionKey}`),
-      getDriverMap(latestSessionKey),
-    ]);
-
-    return standings
-      .sort((a, b) => a.position_current - b.position_current)
-      .map(s => {
-        const d = driverMap[s.driver_number] || {};
-        return {
-          position  : s.position_current,
-          driverName: `${d.first_name || ''} ${d.last_name || ''}`.trim() || `#${s.driver_number}`,
-          teamName  : d.team_name || 'Unknown',
-          points    : s.points_current,
-        };
+  const results = [];
+  for (const session of past) {
+    const ranked = await getRankedResults(session.session_key);
+    const top10  = ranked.slice(0, 10);
+    if (top10.length > 0) {
+      results.push({
+        raceName   : `${session.country_name || ''} GP`.trim(),
+        circuitName: session.circuit_name || session.location,
+        date       : session.date_start.slice(0, 10),
+        top10,
       });
-  } catch (e) {
-    console.warn('   Could not fetch standings:', e.message);
-    return [];
+    }
   }
+
+  return results;
 }
 
 // ---------------------------------------------------------------------------
-// MASTER COLLECTOR
+// DRIVER STANDINGS — latest saved snapshot for the season
 // ---------------------------------------------------------------------------
-export async function collectRaceWeekendData() {
-  console.log('🏎️  Fetching F1 data from OpenF1...');
+export async function getDriverStandings(year) {
+  const latest = await query(
+    `SELECT st.session_key
+     FROM standings st
+     JOIN sessions s ON s.session_key = st.session_key
+     WHERE s.year = ?
+     ORDER BY s.date_end DESC
+     LIMIT 1`,
+    [year]
+  );
+  if (latest.length === 0) return [];
 
-  const weekend = await getCurrentRaceWeekend();
-  console.log(`   📍 Next race: ${weekend.circuitName}, ${weekend.country} (${weekend.dateStart.slice(0, 10)})`);
-  console.log('   ⏱️  Fetching sequentially to respect API rate limits...');
+  const rows = await query(
+    `SELECT st.position, st.points, st.driver_number, d.first_name, d.last_name, d.team_name
+     FROM standings st
+     LEFT JOIN drivers d ON d.driver_number = st.driver_number AND d.year = st.year
+     WHERE st.session_key = ?
+     ORDER BY st.position ASC`,
+    [latest[0].session_key]
+  );
+
+  return rows.map(r => ({
+    position  : r.position,
+    driverName: `${r.first_name || ''} ${r.last_name || ''}`.trim() || `#${r.driver_number}`,
+    teamName  : r.team_name || 'Unknown',
+    points    : r.points,
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// MASTER COLLECTOR — accepts optional meetingKey for historical weekends
+// ---------------------------------------------------------------------------
+export async function collectRaceWeekendData(meetingKey = null) {
+  console.log('🏎️  Loading F1 data from the local database...');
+
+  const weekend = meetingKey
+    ? await getRaceWeekendByKey(meetingKey)
+    : await getCurrentRaceWeekend();
+
+  console.log(`   📍 Race: ${weekend.circuitName}, ${weekend.country} (${weekend.dateStart.slice(0, 10)})`);
 
   const { practice: allPracticeSessions, qualifying: qualifyingResult } = await getWeekendSessions(weekend.meetingKey);
   const historicalRaces = await getHistoricalRaces(weekend.circuitKey, weekend.year);
@@ -291,7 +325,7 @@ export async function collectRaceWeekendData() {
   if (allPracticeSessions.length > 0) {
     console.log(`   ✅ Practice sessions: ${allPracticeSessions.map(s => s.sessionName).join(', ')}`);
   } else {
-    console.log('   ⚠️  No practice data yet for this weekend');
+    console.log('   ⚠️  No practice data saved yet for this weekend');
   }
   console.log(`   ✅ Qualifying: ${qualifyingResult ? qualifyingResult.sessionName : 'not yet available'}`);
   console.log(`   ✅ Historical races at this circuit: ${historicalRaces.length} year(s)`);
