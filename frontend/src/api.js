@@ -1,20 +1,44 @@
 const BASE = '/api'
 
+// Wraps fetch + JSON parsing with a friendly error on non-OK / empty bodies,
+// and a single retry — dev-mode `node --watch` restarts briefly drop
+// in-flight requests with an empty response.
+async function fetchJson(url, options, retried = false) {
+  let res
+  try {
+    res = await fetch(url, options)
+  } catch (e) {
+    if (!retried) return delayThenRetry(url, options)
+    throw new Error(`Network error reaching ${url}: ${e.message}`)
+  }
+
+  const text = await res.text()
+  if (!res.ok || !text) {
+    if (!retried) return delayThenRetry(url, options)
+    throw new Error(!text ? `Empty response from ${url} (status ${res.status})` : `Request to ${url} failed: ${res.status} ${text}`)
+  }
+  return JSON.parse(text)
+}
+
+function delayThenRetry(url, options) {
+  return new Promise(resolve => setTimeout(resolve, 300)).then(() => fetchJson(url, options, true))
+}
+
 export const getWeekends = (year) =>
-  fetch(`${BASE}/weekends?year=${year}`).then(r => r.json())
+  fetchJson(`${BASE}/weekends?year=${year}`)
 
 export const getWeekendDetail = (meetingKey) =>
-  fetch(`${BASE}/weekend/${meetingKey}`).then(r => r.json())
+  fetchJson(`${BASE}/weekend/${meetingKey}`)
 
 export const getStandings = (year) =>
-  fetch(`${BASE}/standings?year=${year}`).then(r => r.json())
+  fetchJson(`${BASE}/standings?year=${year}`)
 
 export const generatePrediction = (meetingKey) =>
-  fetch(`${BASE}/predict`, {
+  fetchJson(`${BASE}/predict`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(meetingKey ? { meetingKey } : {}),
-  }).then(r => r.json())
+  })
 
 // SSE-backed import using fetch + ReadableStream (EventSource only supports GET)
 function streamImport(url, onMessage, onDone, onError) {
