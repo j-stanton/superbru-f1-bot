@@ -119,7 +119,7 @@ Respond ONLY with a JSON object — no markdown fences, no preamble:
 
 export async function generatePredictions(data) {
   const apiKey = process.env.OPENROUTER_API_KEY;
-  const model  = process.env.OPENROUTER_MODEL || 'google/gemini-flash-1.5';
+  const model  = process.env.OPENROUTER_MODEL || 'google/gemini-2.5-flash';
 
   if (!apiKey || apiKey.startsWith('sk-or-xxx')) {
     throw new Error('OPENROUTER_API_KEY not set in .env file');
@@ -138,7 +138,7 @@ export async function generatePredictions(data) {
     headers: {
       'Authorization': `Bearer ${apiKey}`,
       'Content-Type' : 'application/json',
-      'HTTP-Referer' : 'https://github.com/superbru-f1-agent',
+      'HTTP-Referer' : 'https://github.com/jamesstanton/superbru-f1-bot',
       'X-Title'      : 'Superbru F1 Agent',
     },
     body: JSON.stringify({

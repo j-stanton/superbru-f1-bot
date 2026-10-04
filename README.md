@@ -3,6 +3,10 @@
 An AI-powered bot that generates F1 predictions using race data stored in a local
 MySQL database and an LLM via OpenRouter.
 
+> **Unofficial hobby project.** Not affiliated with or endorsed by Superbru,
+> OpenF1, OpenRouter or Formula 1. Predictions come from an LLM and are for fun —
+> don't expect them to be good.
+
 ## How It Works
 
 1. **Reads F1 data from a local MySQL database** — race weekend, practice/qualifying
@@ -27,8 +31,8 @@ npm install
 
 ### 2. Set up the database
 
-Create the database, an app user, and load the schema (edit the password in
-`db/setup.sql` first):
+Requires Node 18+ and MySQL 8+. Create the database, an app user, and load the
+schema (edit the password in `db/setup.sql` first, then run from the repo root):
 
 ```bash
 mysql -u root -p < db/setup.sql
@@ -39,16 +43,11 @@ This creates the tables described in `db/schema.sql`:
 
 ### 3. Configure credentials
 
-Edit `.env`:
-```
-OPENROUTER_API_KEY=sk-or-xxxxxxxxxx
-OPENROUTER_MODEL=google/gemini-flash-1.5
+Copy the example file and fill in your OpenRouter key and the DB password you
+set in `db/setup.sql`:
 
-DB_HOST=localhost
-DB_PORT=3306
-DB_USER=superbru_f1
-DB_PASSWORD=your_db_password
-DB_NAME=superbru_f1
+```bash
+cp .env.example .env
 ```
 
 Get your OpenRouter key at: https://openrouter.ai
@@ -103,6 +102,18 @@ a harmless no-op.
 `npm run import-season -- <year>` and `npm run sync` are also available as shortcuts
 for the two scripts above.
 
+### Web dashboard (optional)
+
+A Vue frontend and Express API let you browse saved data, trigger imports and
+generate predictions from the browser.
+
+```bash
+npm --prefix frontend install
+npm run dev          # API on :3001 + Vite dev server with hot reload
+```
+
+For a production-style run: `npm run build && npm run preview`.
+
 ---
 
 ## Scheduling
@@ -140,8 +151,10 @@ superbru-f1-bot/
 │   ├── openf1Client.js       # Rate-limited OpenF1 API client (used by the import scripts only)
 │   ├── importHelpers.js      # Shared upsert logic for the import scripts
 │   ├── f1Data.js             # Reads race-weekend data from MySQL for prediction runs
-│   └── predictor.js          # OpenRouter LLM prediction engine
-├── .env                      # Your credentials (never commit this!)
+│   ├── predictor.js          # OpenRouter LLM prediction engine
+│   └── server.js             # Express API used by the web dashboard
+├── frontend/                 # Vue 3 + Vite dashboard
+├── .env.example              # Template for your local .env (never commit .env!)
 └── package.json
 ```
 
@@ -166,14 +179,15 @@ previous seasons to populate circuit-history comparisons.
 
 ---
 
-## OpenRouter Model Options
+## OpenRouter Models
 
-| Model | Speed | Cost | Quality |
-|-------|-------|------|---------|
-| `google/gemini-flash-1.5` | Fast | Very cheap | Great |
-| `anthropic/claude-3-haiku` | Fast | Cheap | Excellent |
-| `mistralai/mistral-small` | Fast | Cheap | Good |
-| `anthropic/claude-3.5-sonnet` | Medium | Moderate | Best |
+Set `OPENROUTER_MODEL` in `.env` to any model id from
+[openrouter.ai/models](https://openrouter.ai/models). The default is
+`google/gemini-2.5-flash`, which is cheap and fast. A larger model may give
+better predictions at higher cost. Free models work but can be slow.
 
-For F1 predictions, `gemini-flash-1.5` is the best value. The free tier
-(`openrouter/free`) works but can be slow to respond.
+---
+
+## License
+
+[MIT](LICENSE). Race data comes from the [OpenF1](https://openf1.org) API.
