@@ -12,28 +12,26 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let lastRequestTime = 0;
 const MIN_GAP_MS = 600;
 
-async function ofetch(path, retries = 3) {
-  const now = Date.now();
-  const gap = now - lastRequestTime;
-  if (gap < MIN_GAP_MS) await delay(MIN_GAP_MS - gap);
-  lastRequestTime = Date.now();
+async function ofetch(path, attempts = 6) {
+  for (let attempt = 1; ; attempt++) {
+    const gap = Date.now() - lastRequestTime;
+    if (gap < MIN_GAP_MS) await delay(MIN_GAP_MS - gap);
+    lastRequestTime = Date.now();
 
-  for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       const res = await fetch(`${OPENF1_BASE}${path}`);
-      if (res.status === 429) {
-        const wait = attempt * 2000;
-        console.warn(`   ⏳ Rate limited — waiting ${wait / 1000}s (retry ${attempt}/${retries})...`);
+      if (res.status === 404) return [];  // OpenF1's "No results found"
+      if (res.status === 429 && attempt < attempts) {
+        const wait = attempt * 3000;
+        console.warn(`   ⏳ Rate limited — waiting ${wait / 1000}s (retry ${attempt}/${attempts - 1})...`);
         await delay(wait);
-        lastRequestTime = Date.now();
         continue;
       }
       if (!res.ok) throw new Error(`OpenF1 ${path} → HTTP ${res.status}`);
       return await res.json();
     } catch (e) {
-      if (attempt === retries) throw e;
+      if (attempt >= attempts) throw e;
       await delay(1000 * attempt);
-      lastRequestTime = Date.now();
     }
   }
 }
@@ -58,4 +56,12 @@ export async function fetchSessionResults(sessionKey) {
 
 export async function fetchChampionshipStandings(sessionKey) {
   return (await ofetch(`/championship_drivers?session_key=${sessionKey}`)) || [];
+}
+
+export async function fetchStartingGrid(qualifyingSessionKey) {
+  return (await ofetch(`/starting_grid?session_key=${qualifyingSessionKey}`)) || [];
+}
+
+export async function fetchLaps(sessionKey) {
+  return (await ofetch(`/laps?session_key=${sessionKey}`)) || [];
 }

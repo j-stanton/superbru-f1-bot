@@ -1,28 +1,38 @@
 const BASE = '/api'
 
-// Wraps fetch + JSON parsing with a friendly error on non-OK / empty bodies,
-// and a single retry — dev-mode `node --watch` restarts briefly drop
-// in-flight requests with an empty response.
+// Wraps fetch + JSON parsing with a friendly error. Reads are retried once —
+// dev-mode `node --watch` restarts briefly drop in-flight requests. Writes are
+// not, so a prediction or import is never started twice.
 async function fetchJson(url, options, retried = false) {
+  const canRetry = !retried && !options?.method
   let res
   try {
     res = await fetch(url, options)
   } catch (e) {
-    if (!retried) return delayThenRetry(url, options)
+    if (canRetry) return delayThenRetry(url)
     throw new Error(`Network error reaching ${url}: ${e.message}`)
   }
 
   const text = await res.text()
   if (!res.ok || !text) {
-    if (!retried) return delayThenRetry(url, options)
-    throw new Error(!text ? `Empty response from ${url} (status ${res.status})` : `Request to ${url} failed: ${res.status} ${text}`)
+    if (canRetry) return delayThenRetry(url)
+    let message
+    try { message = JSON.parse(text).error } catch {}
+    throw new Error(message || (text ? `Request to ${url} failed: ${res.status} ${text}` : `Empty response from ${url} (status ${res.status})`))
   }
   return JSON.parse(text)
 }
 
-function delayThenRetry(url, options) {
-  return new Promise(resolve => setTimeout(resolve, 300)).then(() => fetchJson(url, options, true))
+function delayThenRetry(url) {
+  return new Promise(resolve => setTimeout(resolve, 300)).then(() => fetchJson(url, undefined, true))
 }
+
+const post = (url, body) =>
+  fetchJson(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
 
 export const getWeekends = (year) =>
   fetchJson(`${BASE}/weekends?year=${year}`)
@@ -34,11 +44,19 @@ export const getStandings = (year) =>
   fetchJson(`${BASE}/standings?year=${year}`)
 
 export const generatePrediction = (meetingKey) =>
-  fetchJson(`${BASE}/predict`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(meetingKey ? { meetingKey } : {}),
-  })
+  post(`${BASE}/predict`, meetingKey ? { meetingKey } : {})
+
+export const getPredictions = (meetingKey) =>
+  fetchJson(`${BASE}/predictions?meetingKey=${meetingKey}`)
+
+export const lockPicks = (predictionId) =>
+  post(`${BASE}/picks`, { predictionId })
+
+export const lockSprintPick = (meetingKey, team) =>
+  post(`${BASE}/picks/sprint`, { meetingKey, team })
+
+export const getPicks = (year) =>
+  fetchJson(`${BASE}/picks?year=${year}`)
 
 // SSE-backed import using fetch + ReadableStream (EventSource only supports GET)
 function streamImport(url, onMessage, onDone, onError) {

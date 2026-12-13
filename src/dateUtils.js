@@ -9,6 +9,10 @@ export function toMysqlDateTime(isoString) {
   return new Date(isoString).toISOString().slice(0, 19).replace('T', ' ');
 }
 
+export function nowMysqlDateTime() {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+}
+
 export function fromMysqlDateTime(mysqlString) {
   if (!mysqlString) return null;
   return new Date(`${mysqlString.replace(' ', 'T')}Z`);

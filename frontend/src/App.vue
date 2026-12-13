@@ -4,6 +4,7 @@ import NavBar from './components/NavBar.vue'
 import PredictView from './views/PredictView.vue'
 import DataView from './views/DataView.vue'
 import ImportView from './views/ImportView.vue'
+import PicksView from './views/PicksView.vue'
 
 const activeTab = ref('predict')
 </script>
@@ -13,6 +14,7 @@ const activeTab = ref('predict')
 
   <main class="main-content">
     <PredictView v-if="activeTab === 'predict'" />
+    <PicksView   v-if="activeTab === 'picks'" />
     <DataView    v-if="activeTab === 'data'" />
     <ImportView  v-if="activeTab === 'import'" />
   </main>

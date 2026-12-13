@@ -1,6 +1,8 @@
 // src/predictor.js
 // Uses OpenRouter LLM to generate F1 predictions based on OpenF1 data
 
+import { matchTeam } from './scoring.js';
+
 const OPENROUTER_BASE = 'https://openrouter.ai/api/v1';
 
 function formatTime(seconds) {
@@ -11,7 +13,7 @@ function formatTime(seconds) {
 }
 
 function buildPrompt(data) {
-  const { weekend, allPracticeSessions, qualifyingResult, historicalRaces, recentRaces, standings } = data;
+  const { weekend, allPracticeSessions, qualifyingResult, historicalRaces, recentRaces, standings, sprintTeams } = data;
 
   let prompt = `You are an expert F1 analyst making predictions for a fantasy predictor game (Superbru).
 
@@ -22,9 +24,15 @@ function buildPrompt(data) {
 
 ## Your Task
 Predict:
-1. **Pole Position** — fastest qualifier
+1. **Pole Position** — who starts the Grand Prix at the front of the grid (allow for grid penalties)
 2. **Top 10 Race Finishers** — positions 1–10 in order
 3. **Fastest Lap** — who sets the fastest lap during the race
+${sprintTeams ? `4. **Sprint Team** — the team whose two drivers score the most points combined in the sprint race
+   Teams: ${sprintTeams.join(', ')}
+` : ''}
+## Scoring
+Each picked driver who finishes in the top 10 scores, with extra for the exact position
+(more on the podium) and a bonus for naming all three podium finishers.
 
 `;
 
@@ -110,16 +118,18 @@ Respond ONLY with a JSON object — no markdown fences, no preamble:
     "9th Place Driver Name",
     "10th Place Driver Name"
   ],
-  "fastestLap": "Full Driver Name",
+  "fastestLap": "Full Driver Name",${sprintTeams ? '\n  "sprintTeam": "Team Name",' : ''}
   "confidence": "low|medium|high"
 }`;
 
   return prompt;
 }
 
+export const modelName = () => process.env.OPENROUTER_MODEL || 'google/gemini-2.5-flash';
+
 export async function generatePredictions(data) {
   const apiKey = process.env.OPENROUTER_API_KEY;
-  const model  = process.env.OPENROUTER_MODEL || 'google/gemini-2.5-flash';
+  const model  = modelName();
 
   if (!apiKey || apiKey.startsWith('sk-or-xxx')) {
     throw new Error('OPENROUTER_API_KEY not set in .env file');
@@ -138,14 +148,14 @@ export async function generatePredictions(data) {
     headers: {
       'Authorization': `Bearer ${apiKey}`,
       'Content-Type' : 'application/json',
-      'HTTP-Referer' : 'https://github.com/jamesstanton/superbru-f1-bot',
+      'HTTP-Referer' : 'https://github.com/j-stanton/superbru-f1-bot',
       'X-Title'      : 'Superbru F1 Agent',
     },
     body: JSON.stringify({
       model,
       messages   : [{ role: 'user', content: prompt }],
       temperature: 0.3,
-      max_tokens : 800,
+      max_tokens : 4000, // reasoning models spend tokens before answering
     }),
   });
 
@@ -172,6 +182,8 @@ export async function generatePredictions(data) {
     if (predictions.top10.length !== 10) {
       throw new Error(`Expected 10 top finishers, got ${predictions.top10.length}`);
     }
+    // an unrecognised team is dropped: the sprint pick can still be chosen by hand
+    predictions.sprintTeam = data.sprintTeams ? matchTeam(predictions.sprintTeam, data.sprintTeams) : null;
 
     return predictions;
   } catch (e) {
@@ -185,6 +197,7 @@ export function displayPredictions(predictions, weekendInfo) {
   console.log('='.repeat(52));
   console.log(`\n🎯  POLE POSITION : ${predictions.polePosition}`);
   console.log(`⚡  FASTEST LAP   : ${predictions.fastestLap}`);
+  if (predictions.sprintTeam) console.log(`🏁  SPRINT TEAM   : ${predictions.sprintTeam}`);
   console.log(`\n📊  TOP 10 FINISH :`);
   predictions.top10.forEach((driver, idx) => {
     const medal = idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `P${idx + 1}`;

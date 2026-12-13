@@ -45,6 +45,10 @@ function posBadgeClass(pos) {
         <span class="f1-label">Fastest Lap</span>
         <span class="highlight__value">{{ predictions.fastestLap }}</span>
       </div>
+      <div v-if="predictions.sprintTeam" class="highlight highlight--wide">
+        <span class="f1-label">Sprint Team</span>
+        <span class="highlight__value">{{ predictions.sprintTeam }}</span>
+      </div>
     </div>
 
     <!-- Top 10 Grid -->
@@ -144,6 +148,11 @@ function posBadgeClass(pos) {
 
 .highlight:first-child {
   border-right: 1px solid var(--f1-border);
+}
+
+.highlight--wide {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--f1-border);
 }
 
 .highlight__value {

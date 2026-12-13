@@ -1,15 +1,19 @@
 // src/importHelpers.js
-// Shared upsert logic for turning raw OpenF1 responses into rows in our MySQL
-// tables. Used by both scripts/importSeason.js (bulk backfill) and
-// scripts/syncResults.js (incremental "save what just finished").
+// The import pipeline: pulls sessions from OpenF1 into MySQL. Used by
+// scripts/importSeason.js, scripts/syncResults.js and the dashboard's Import tab.
 
 import { query } from './db.js';
-import { fetchSessions, fetchDrivers, fetchSessionResults, fetchChampionshipStandings } from './openf1Client.js';
+import {
+  fetchSessions, fetchDrivers, fetchSessionResults, fetchChampionshipStandings,
+  fetchStartingGrid, fetchLaps,
+} from './openf1Client.js';
 import { toMysqlDateTime } from './dateUtils.js';
 
+const sessionYear = session => session.year ?? new Date(session.date_start).getUTCFullYear();
+
 // Upsert circuit + meeting + session rows for one raw OpenF1 session object.
-export async function upsertSession(session) {
-  const year = session.year ?? new Date(session.date_start).getFullYear();
+async function upsertSession(session) {
+  const year = sessionYear(session);
   const dateStart = toMysqlDateTime(session.date_start);
   const dateEnd = toMysqlDateTime(session.date_end);
 
@@ -51,41 +55,64 @@ export async function upsertSession(session) {
       year,
     ]
   );
-
-  return year;
 }
 
-async function upsertDrivers(driversRaw, year) {
-  for (const d of driversRaw) {
+// Finished sessions with something not saved yet, or whose result can still
+// change: penalties count until the next race weekend starts. 'sync' looks back
+// 14 days; 'meeting' and 'season' cover what was asked for.
+async function findMissing({ mode, meetingKey, year }) {
+  const scope = {
+    season : ['s.year = ?', [year]],
+    meeting: ['s.meeting_key = ?', [meetingKey]],
+    sync   : ['s.date_end > UTC_TIMESTAMP() - INTERVAL 14 DAY', []],
+  }[mode];
+
+  return query(
+    `SELECT * FROM (
+       SELECT s.session_key, s.session_type, s.session_name, s.year, s.date_start,
+         EXISTS (SELECT 1 FROM session_results r WHERE r.session_key = s.session_key) AS has_results,
+         EXISTS (SELECT 1 FROM standings t WHERE t.session_key = s.session_key) AS has_standings,
+         EXISTS (SELECT 1 FROM fastest_laps f WHERE f.session_key = s.session_key) AS has_lap,
+         EXISTS (SELECT 1 FROM starting_grid g WHERE g.session_key = s.session_key) AS has_grid,
+         EXISTS (SELECT 1 FROM sprint_teams p WHERE p.session_key = s.session_key) AS has_teams,
+         NOT EXISTS (SELECT 1 FROM sessions n WHERE n.meeting_key <> s.meeting_key
+                     AND n.date_start > s.date_end AND n.date_start < UTC_TIMESTAMP()) AS may_change
+       FROM sessions s
+       WHERE s.date_end < UTC_TIMESTAMP() AND ${scope[0]}
+     ) AS t
+     WHERE NOT has_results
+        OR (session_type = 'Race' AND (NOT has_standings OR NOT has_lap OR may_change))
+        OR (session_name = 'Qualifying' AND (NOT has_grid OR may_change))
+        OR (session_name = 'Sprint' AND NOT has_teams)
+     ORDER BY date_start`,
+    scope[1]
+  );
+}
+
+async function saveDrivers(rows, year) {
+  for (const d of rows) {
     await query(
       `INSERT INTO drivers (driver_number, year, first_name, last_name, team_name)
        VALUES (?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE first_name = VALUES(first_name), last_name = VALUES(last_name),
-         team_name = VALUES(team_name)`,
+       ON DUPLICATE KEY UPDATE first_name = COALESCE(VALUES(first_name), first_name),
+         last_name = COALESCE(VALUES(last_name), last_name),
+         team_name = COALESCE(VALUES(team_name), team_name)`,
       [d.driver_number, year, d.first_name || null, d.last_name || null, d.team_name || null]
     );
   }
 }
 
-// Fetch + save the classification results (and driver list) for one session.
-// Returns the number of result rows saved.
-export async function saveSessionResults(session, year) {
-  const [results, driversRaw] = await Promise.all([
-    fetchSessionResults(session.session_key),
-    fetchDrivers(session.session_key),
-  ]);
+async function saveResults({ session_key, year }, results) {
+  // a disqualified driver drops out of the classification, so remove their old row
+  await query(
+    'DELETE FROM session_results WHERE session_key = ? AND driver_number NOT IN (?)',
+    [session_key, results.map(r => r.driver_number)]
+  );
 
-  await upsertDrivers(driversRaw, year);
-
-  let saved = 0;
   for (const r of results) {
-    if (r.position == null) continue;
-
     let duration = null, q1 = null, q2 = null, q3 = null;
     if (Array.isArray(r.duration)) {
-      q1 = r.duration[0] ?? null;
-      q2 = r.duration[1] ?? null;
-      q3 = r.duration[2] ?? null;
+      [q1 = null, q2 = null, q3 = null] = r.duration;
     } else if (r.duration != null) {
       duration = r.duration;
     }
@@ -96,91 +123,151 @@ export async function saveSessionResults(session, year) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE position = VALUES(position), duration_seconds = VALUES(duration_seconds),
          q1_seconds = VALUES(q1_seconds), q2_seconds = VALUES(q2_seconds), q3_seconds = VALUES(q3_seconds)`,
-      [session.session_key, r.driver_number, year, r.position, duration, q1, q2, q3]
+      [session_key, r.driver_number, year, r.position, duration, q1, q2, q3]
     );
-    saved++;
   }
-  return saved;
 }
 
-// Fetch + save a championship-standings snapshot "as of" a race session.
-// Returns the number of standings rows saved.
-export async function saveStandings(session, year) {
-  const [standings, driversRaw] = await Promise.all([
-    fetchChampionshipStandings(session.session_key),
-    fetchDrivers(session.session_key),
-  ]);
-
-  await upsertDrivers(driversRaw, year);
-
-  let saved = 0;
+async function saveStandings({ session_key, year }, standings) {
   for (const s of standings) {
     await query(
       `INSERT INTO standings (session_key, driver_number, year, position, points)
        VALUES (?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE position = VALUES(position), points = VALUES(points)`,
-      [session.session_key, s.driver_number, year, s.position_current, s.points_current]
+      [session_key, s.driver_number, year, s.position_current, s.points_current]
     );
-    saved++;
   }
-  return saved;
 }
 
-export async function hasSessionResults(sessionKey) {
-  const rows = await query('SELECT 1 FROM session_results WHERE session_key = ? LIMIT 1', [sessionKey]);
-  return rows.length > 0;
+async function saveGrid({ session_key, year }, grid) {
+  for (const g of grid) {
+    await query(
+      `INSERT INTO starting_grid (session_key, driver_number, year, position)
+       VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE position = VALUES(position)`,
+      [session_key, g.driver_number, year, g.position]
+    );
+  }
 }
 
-export async function hasStandings(sessionKey) {
-  const rows = await query('SELECT 1 FROM standings WHERE session_key = ? LIMIT 1', [sessionKey]);
-  return rows.length > 0;
+async function saveFastestLap({ session_key, year }, lap) {
+  await query(
+    `INSERT INTO fastest_laps (session_key, driver_number, year, lap_seconds)
+     VALUES (?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE driver_number = VALUES(driver_number), lap_seconds = VALUES(lap_seconds)`,
+    [session_key, lap.driver_number, year, lap.lap_duration]
+  );
 }
 
-// Fetch + save all completed sessions for a specific meeting from OpenF1.
-// onProgress(msg) is called with colon-delimited status lines for SSE streaming.
-export async function importMeeting(meetingKey, onProgress = null) {
-  const log = msg => { if (onProgress) onProgress(msg); };
-
-  const sessions = await fetchSessions({ meetingKey });
-  if (!sessions || sessions.length === 0) {
-    throw new Error(`No sessions found on OpenF1 for meeting_key ${meetingKey}`);
+// Team totals for a sprint, using the line-up of the day so that a later driver
+// swap can't move points. Returns the number of teams saved.
+async function saveSprintTeams({ session_key }, results, driverRows) {
+  const teamOf = new Map(driverRows.map(d => [d.driver_number, d.team_name]));
+  const teams = new Map();
+  for (const r of results) {
+    const name = teamOf.get(r.driver_number);
+    if (!name) continue;
+    const team = teams.get(name) || { points: 0, best: r.position };
+    team.points += r.points ?? Math.max(0, 9 - r.position);
+    team.best = Math.min(team.best, r.position);
+    teams.set(name, team);
   }
 
+  for (const [name, team] of teams) {
+    await query(
+      `INSERT INTO sprint_teams (session_key, team_name, points, best_position)
+       VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE points = VALUES(points), best_position = VALUES(best_position)`,
+      [session_key, name, team.points, team.best]
+    );
+  }
+  return teams.size;
+}
+
+// Fetch and save everything for one finished session. Returns what was new, or
+// null when OpenF1 has published nothing for it yet.
+async function importSession(session) {
+  const key = session.session_key;
+  const driverRows = await fetchDrivers(key);
+  if (!driverRows.length) return null;
+
+  // unclassified drivers have no position, or a code such as 'RT'
+  const classified = r => Number.isInteger(r.position);
+  const results = (await fetchSessionResults(key)).filter(classified);
+  const grid = session.session_name === 'Qualifying'
+    ? (await fetchStartingGrid(key)).filter(classified)
+    : [];
+  const isRace = session.session_type === 'Race';  // includes sprints
+  const standings = isRace ? await fetchChampionshipStandings(key) : [];
+  const laps = isRace ? (await fetchLaps(key)).filter(l => l.lap_duration != null) : [];
+  const fastest = laps.sort((a, b) => a.lap_duration - b.lap_duration)[0];
+
+  // results and standings have a foreign key on drivers
+  const known = new Set(driverRows.map(d => d.driver_number));
+  const unlisted = [...results, ...standings].filter(r => !known.has(r.driver_number));
+  await saveDrivers([...driverRows, ...unlisted.map(r => ({ driver_number: r.driver_number }))], session.year);
+
+  const added = [];
+  if (results.length) {
+    await saveResults(session, results);
+    if (!session.has_results) added.push(`${results.length} results`);
+  }
+  if (standings.length) {
+    await saveStandings(session, standings);
+    if (!session.has_standings) added.push('standings');
+  }
+  if (fastest) {
+    await saveFastestLap(session, fastest);
+    if (!session.has_lap) added.push('fastest lap');
+  }
+  if (grid.length) {
+    await saveGrid(session, grid);
+    if (!session.has_grid) added.push('starting grid');
+  }
+  if (session.session_name === 'Sprint' && results.length) {
+    const teams = await saveSprintTeams(session, results, driverRows);
+    if (teams && !session.has_teams) added.push('sprint team points');
+  }
+
+  return results.length ? added : null;
+}
+
+// Run one import. mode: 'sync' (the last 14 days), 'meeting' (with meetingKey)
+// or 'season' (with year). onProgress receives { type, session, detail }.
+// Returns the number of sessions that gained new data.
+export async function runImport({ mode, meetingKey, year = new Date().getUTCFullYear() }, onProgress = () => {}) {
+  const sessions = await fetchSessions(mode === 'meeting' ? { meetingKey } : { year });
+  if (!sessions.length) {
+    throw new Error(`No sessions found on OpenF1 for ${mode === 'meeting' ? `meeting ${meetingKey}` : year}`);
+  }
   sessions.sort((a, b) => new Date(a.date_start) - new Date(b.date_start));
+  for (const session of sessions) await upsertSession(session);
 
-  const now = new Date();
+  // cancelled sessions never get results, so they are not worth asking for
+  const cancelled = new Set(sessions.filter(s => s.is_cancelled).map(s => s.session_key));
+  const missing = (await findMissing({ mode, meetingKey, year })).filter(s => !cancelled.has(s.session_key));
+  onProgress({
+    type: 'info',
+    session: 'import',
+    detail: missing.length ? `${missing.length} session(s) to check` : 'Everything finished so far is already saved',
+  });
+
   let saved = 0;
-
-  for (const session of sessions) {
-    const year = await upsertSession(session);
-    const completed = new Date(session.date_end) < now;
-
-    if (!completed) {
-      log(`SKIP:${session.session_name}:not yet completed`);
-      continue;
-    }
-
-    if (await hasSessionResults(session.session_key)) {
-      log(`SKIP:${session.session_name}:already saved`);
-      continue;
-    }
-
+  for (const s of missing) {
+    const session = `${s.session_name} (${s.date_start.slice(0, 10)})`;
     try {
-      const count = await saveSessionResults(session, year);
-      if (count > 0) {
+      const added = await importSession(s);
+      if (!added) {
+        onProgress({ type: 'empty', session, detail: 'nothing published yet' });
+      } else if (added.length) {
         saved++;
-        log(`SAVED:${session.session_name}:${count} results`);
-        if (session.session_type === 'Race') {
-          const standingsCount = await saveStandings(session, year);
-          log(`STANDINGS:${session.session_name}:${standingsCount} drivers`);
-        }
+        onProgress({ type: 'saved', session, detail: added.join(', ') });
       } else {
-        log(`EMPTY:${session.session_name}:no results available yet`);
+        onProgress({ type: 'skip', session, detail: 'checked for changes' });
       }
     } catch (e) {
-      log(`ERROR:${session.session_name}:${e.message}`);
+      onProgress({ type: 'error', session, detail: e.message });
     }
   }
-
   return saved;
 }

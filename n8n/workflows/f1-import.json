@@ -1,0 +1,1154 @@
+{
+  "id": "superbruF1Import",
+  "name": "Superbru F1 import",
+  "nodes": [
+    {
+      "id": "930c4335-1189-56fa-a1cd-2294223d154a",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "f1-import",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "f1-import"
+    },
+    {
+      "id": "6a61fe35-4add-5b89-9e1b-d9b6ada32245",
+      "name": "Race weekend schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        400
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "15 * * * 5,6,0,1"
+            },
+            {
+              "field": "cronExpression",
+              "expression": "15 6 * * 2,3,4"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "423f5588-863b-5bb6-bf43-eb4e967819ff",
+      "name": "Params",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Webhook body: { mode: 'sync' | 'meeting' | 'season', meetingKey?, year? }\n// The schedule trigger has no body and always syncs.\nconst input = $input.first().json;\nconst body = input.body || {};\nconst mode = body.mode || 'sync';\nconst year = Number(body.year) || new Date().getUTCFullYear();\nconst meetingKey = Number(body.meetingKey) || 0;\nif (mode === 'meeting' && !meetingKey) throw new Error('meetingKey is required');\n\nconst query = mode === 'meeting' ? `meeting_key=${meetingKey}` : `year=${year}`;\nreturn [{ json: { mode, year, meetingKey, fromWebhook: input.body !== undefined, query } }];"
+      }
+    },
+    {
+      "id": "3e56bea4-3206-5dd3-b5be-ba0ddb3b5856",
+      "name": "Season import?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "b8ebab53-fbad-55b2-a3ff-cbc7876856d4",
+              "leftValue": "={{ $json.mode === 'season' && $json.fromWebhook }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "db0fa360-0367-5a0e-9ee4-d7510b9b50f2",
+      "name": "Reply started",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        180
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ message: 'Season import for ' + $('Params').first().json.year + ' started in n8n' }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "4cb51d81-df27-514f-93ed-ad91c111c126",
+      "name": "Get sessions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "url": "=https://api.openf1.org/v1/sessions?{{ $('Params').first().json.query }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "6f6a9572-2168-56fb-959b-1e3ffed00708",
+      "name": "Shape calendar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const rows = $input.all().map(i => i.json).filter(s => s.session_key);\nif (!rows.length) throw new Error('OpenF1 returned no sessions');\n\nconst utc = iso => iso ? new Date(iso).toISOString().slice(0, 19).replace('T', ' ') : null;\nrows.sort((a, b) => new Date(a.date_start) - new Date(b.date_start));\n\nconst circuits = new Map(), meetings = new Map(), sessions = [];\nfor (const s of rows) {\n  const year = s.year ?? new Date(s.date_start).getUTCFullYear();\n  circuits.set(s.circuit_key, {\n    circuit_key: s.circuit_key,\n    short_name: s.circuit_short_name || s.location || null,\n    location: s.location || null,\n    country_name: s.country_name || null,\n    country_code: s.country_code || null,\n  });\n  // rows are sorted, so the first session seen is the meeting's start\n  if (!meetings.has(s.meeting_key)) {\n    meetings.set(s.meeting_key, {\n      meeting_key: s.meeting_key, circuit_key: s.circuit_key, year,\n      country_name: s.country_name || null, date_start: utc(s.date_start),\n    });\n  }\n  sessions.push({\n    session_key: s.session_key, meeting_key: s.meeting_key, circuit_key: s.circuit_key,\n    session_type: s.session_type, session_name: s.session_name,\n    date_start: utc(s.date_start), date_end: utc(s.date_end), year,\n  });\n}\n// cancelled sessions never get results, so they are not worth asking for\nconst cancelled = rows.filter(s => s.is_cancelled).map(s => s.session_key);\nreturn [{ json: { circuits: [...circuits.values()], meetings: [...meetings.values()], sessions, cancelled } }];"
+      }
+    },
+    {
+      "id": "a0b49dd9-9c73-5e4d-b234-797bef552aa8",
+      "name": "Save circuits",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        1320,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO circuits (`circuit_key`, `short_name`, `location`, `country_name`, `country_code`)\nSELECT j.`circuit_key`, j.`short_name`, j.`location`, j.`country_name`, j.`country_code`\nFROM JSON_TABLE($1, '$[*]' COLUMNS (\n    `circuit_key` INT PATH '$.circuit_key',\n    `short_name` VARCHAR(100) PATH '$.short_name',\n    `location` VARCHAR(100) PATH '$.location',\n    `country_name` VARCHAR(100) PATH '$.country_name',\n    `country_code` VARCHAR(10) PATH '$.country_code'\n)) AS j\nON DUPLICATE KEY UPDATE `circuit_key` = j.`circuit_key`, `short_name` = j.`short_name`, `location` = j.`location`, `country_name` = j.`country_name`, `country_code` = j.`country_code`",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($('Shape calendar').first().json.circuits) ] }}"
+        }
+      },
+      "credentials": {
+        "mySql": {
+          "id": null,
+          "name": "superbru_f1 MySQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "0161ef94-84af-5e08-8eb5-983b603c5cfe",
+      "name": "Save meetings",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        1540,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO meetings (`meeting_key`, `circuit_key`, `year`, `country_name`, `date_start`)\nSELECT j.`meeting_key`, j.`circuit_key`, j.`year`, j.`country_name`, j.`date_start`\nFROM JSON_TABLE($1, '$[*]' COLUMNS (\n    `meeting_key` INT PATH '$.meeting_key',\n    `circuit_key` INT PATH '$.circuit_key',\n    `year` SMALLINT PATH '$.year',\n    `country_name` VARCHAR(100) PATH '$.country_name',\n    `date_start` DATETIME PATH '$.date_start'\n)) AS j\nON DUPLICATE KEY UPDATE `country_name` = j.`country_name`, `date_start` = LEAST(meetings.`date_start`, j.`date_start`)",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($('Shape calendar').first().json.meetings) ] }}"
+        }
+      },
+      "credentials": {
+        "mySql": {
+          "id": null,
+          "name": "superbru_f1 MySQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "46827ce1-fea1-5b14-93a3-7b516683ac54",
+      "name": "Save sessions",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        1760,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO sessions (`session_key`, `meeting_key`, `circuit_key`, `session_type`, `session_name`, `date_start`, `date_end`, `year`)\nSELECT j.`session_key`, j.`meeting_key`, j.`circuit_key`, j.`session_type`, j.`session_name`, j.`date_start`, j.`date_end`, j.`year`\nFROM JSON_TABLE($1, '$[*]' COLUMNS (\n    `session_key` INT PATH '$.session_key',\n    `meeting_key` INT PATH '$.meeting_key',\n    `circuit_key` INT PATH '$.circuit_key',\n    `session_type` VARCHAR(20) PATH '$.session_type',\n    `session_name` VARCHAR(50) PATH '$.session_name',\n    `date_start` DATETIME PATH '$.date_start',\n    `date_end` DATETIME PATH '$.date_end',\n    `year` SMALLINT PATH '$.year'\n)) AS j\nON DUPLICATE KEY UPDATE `session_key` = j.`session_key`, `meeting_key` = j.`meeting_key`, `circuit_key` = j.`circuit_key`, `session_type` = j.`session_type`, `session_name` = j.`session_name`, `date_start` = j.`date_start`, `date_end` = j.`date_end`, `year` = j.`year`",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($('Shape calendar').first().json.sessions) ] }}"
+        }
+      },
+      "credentials": {
+        "mySql": {
+          "id": null,
+          "name": "superbru_f1 MySQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "f5a629bd-1cbc-5c33-9085-b0b367cb653e",
+      "name": "Find missing",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        1980,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM (\n  SELECT s.session_key, s.session_type, s.session_name, s.year, s.date_start,\n    EXISTS (SELECT 1 FROM session_results r WHERE r.session_key = s.session_key) AS has_results,\n    EXISTS (SELECT 1 FROM standings t WHERE t.session_key = s.session_key) AS has_standings,\n    EXISTS (SELECT 1 FROM fastest_laps f WHERE f.session_key = s.session_key) AS has_lap,\n    EXISTS (SELECT 1 FROM starting_grid g WHERE g.session_key = s.session_key) AS has_grid,\n    EXISTS (SELECT 1 FROM sprint_teams p WHERE p.session_key = s.session_key) AS has_teams,\n    NOT EXISTS (SELECT 1 FROM sessions n WHERE n.meeting_key <> s.meeting_key\n                AND n.date_start > s.date_end AND n.date_start < UTC_TIMESTAMP()) AS may_change\n  FROM sessions s\n  WHERE s.date_end < UTC_TIMESTAMP()\n    AND NOT JSON_CONTAINS($4, CAST(s.session_key AS CHAR))\n    AND CASE $1\n          WHEN 'season'  THEN s.year = $2\n          WHEN 'meeting' THEN s.meeting_key = $3\n          ELSE s.date_end > UTC_TIMESTAMP() - INTERVAL 14 DAY\n        END\n) AS t\nWHERE NOT has_results\n   OR (session_type = 'Race' AND (NOT has_standings OR NOT has_lap OR may_change))\n   OR (session_name = 'Qualifying' AND (NOT has_grid OR may_change))\n   OR (session_name = 'Sprint' AND NOT has_teams)\nORDER BY date_start",
+        "options": {
+          "queryReplacement": "={{ [ $('Params').first().json.mode, $('Params').first().json.year, $('Params').first().json.meetingKey, JSON.stringify($('Shape calendar').first().json.cancelled) ] }}"
+        }
+      },
+      "credentials": {
+        "mySql": {
+          "id": null,
+          "name": "superbru_f1 MySQL"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "a7298c5d-d95b-53c9-860d-816480da287e",
+      "name": "To do",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.session_key);\nreturn rows.length ? rows.map(json => ({ json })) : [{ json: { none: true } }];"
+      }
+    },
+    {
+      "id": "db95b092-7bbc-5f00-afe3-e0e4be61a935",
+      "name": "Anything to fetch?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2420,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "648ba488-46a0-55cf-854a-411b71bab1d0",
+              "leftValue": "={{ !$json.none }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a8c3d2bc-aa5d-5171-b27f-c7624bae6b1b",
+      "name": "Loop sessions",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        2640,
+        200
+      ],
+      "parameters": {
+        "options": {}
+      }
+    },
+    {
+      "id": "6f56eab9-23aa-5ac8-8ca5-fb39a0c8d7b8",
+      "name": "Pace",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2860,
+        320
+      ],
+      "parameters": {
+        "amount": "={{ $json.session_type === 'Race' ? 8 : $json.session_name === 'Qualifying' ? 6 : 4 }}",
+        "unit": "seconds"
+      },
+      "webhookId": "f1-pace"
+    },
+    {
+      "id": "1e93e30b-0390-533a-bacc-c118c8818461",
+      "name": "Get results",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3080,
+        320
+      ],
+      "parameters": {
+        "url": "=https://api.openf1.org/v1/session_result?session_key={{ $('Pace').first().json.session_key }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "415ef4de-00c3-58b1-ac22-505bebf1b53c",
+      "name": "Get drivers",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3300,
+        320
+      ],
+      "parameters": {
+        "url": "=https://api.openf1.org/v1/drivers?session_key={{ $('Pace').first().json.session_key }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "f45a26e7-8f88-51a6-9db3-c84b0e1ec83b",
+      "name": "Main qualifying?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3420,
+        440
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "afab5142-56d9-5896-9ffd-16841c0fd0dd",
+              "leftValue": "={{ $('Pace').first().json.session_name === 'Qualifying' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "696cd9c8-8b49-531c-906f-46e248aa25b8",
+      "name": "Get grid",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3520,
+        540
+      ],
+      "parameters": {
+        "url": "=https://api.openf1.org/v1/starting_grid?session_key={{ $('Pace').first().json.session_key }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "0306fe2a-0195-5baa-9d52-8aeea691dae3",
+      "name": "Race session?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3620,
+        320
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "8776db47-4565-50af-8044-3f5362e8af32",
+              "leftValue": "={{ $('Pace').first().json.session_type === 'Race' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "e67641ce-0a4e-5a8f-9cf4-9b732cfb6de4",
+      "name": "Get standings",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3740,
+        220
+      ],
+      "parameters": {
+        "url": "=https://api.openf1.org/v1/championship_drivers?session_key={{ $('Pace').first().json.session_key }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "1bd186ea-b852-5ec5-a5e7-b0bcdf0ef664",
+      "name": "Get laps",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3960,
+        220
+      ],
+      "parameters": {
+        "url": "=https://api.openf1.org/v1/laps?session_key={{ $('Pace').first().json.session_key }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "d3534e45-0740-5568-b308-36179197be06",
+      "name": "Shape results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4180,
+        320
+      ],
+      "parameters": {
+        "jsCode": "const session = $('Pace').first().json;\nconst { session_key, year } = session;\n\n// Latest run of a node, ignoring items left over from an earlier session.\nconst fetched = name => {\n  try {\n    return $(name).all().map(i => i.json).filter(r => r.session_key === session_key);\n  } catch {\n    return [];  // node not run for this kind of session\n  }\n};\n\nconst driverRows = fetched('Get drivers');\nconst known = new Set(driverRows.map(d => d.driver_number));\n\n// Without the driver list, save nothing so the next run retries the session.\nconst resultRows = known.size ? fetched('Get results').filter(r => r.position != null) : [];\nconst standingRows = known.size ? fetched('Get standings') : [];\n\nconst results = resultRows.map(r => {\n  const quali = Array.isArray(r.duration);\n  return {\n    session_key, year, driver_number: r.driver_number, position: r.position,\n    duration_seconds: quali ? null : r.duration ?? null,\n    q1_seconds: quali ? r.duration[0] ?? null : null,\n    q2_seconds: quali ? r.duration[1] ?? null : null,\n    q3_seconds: quali ? r.duration[2] ?? null : null,\n  };\n});\nconst standings = standingRows.map(s => ({\n  session_key, year, driver_number: s.driver_number,\n  position: s.position_current, points: s.points_current,\n}));\n\nconst drivers = driverRows.map(d => ({\n  driver_number: d.driver_number, year,\n  first_name: d.first_name || null, last_name: d.last_name || null, team_name: d.team_name || null,\n}));\n// results and standings have a foreign key on drivers\nfor (const row of [...results, ...standings]) {\n  if (!known.has(row.driver_number)) {\n    known.add(row.driver_number);\n    drivers.push({ driver_number: row.driver_number, year, first_name: null, last_name: null, team_name: null });\n  }\n}\n\nconst laps = fetched('Get laps').filter(l => l.lap_duration != null);\nconst best = laps.sort((a, b) => a.lap_duration - b.lap_duration)[0];\nconst fastest = best && known.has(best.driver_number)\n  ? [{ session_key, year, driver_number: best.driver_number, lap_seconds: best.lap_duration }]\n  : [];\n\nconst grid = known.size ? fetched('Get grid').filter(g => g.position != null).map(g => ({\n  session_key, year, driver_number: g.driver_number, position: g.position,\n})) : [];\n\n// Team totals use the line-up of the day, so a later driver swap can't move points.\nconst teams = new Map();\nif (session.session_name === 'Sprint') {\n  const teamOf = new Map(driverRows.map(d => [d.driver_number, d.team_name]));\n  for (const r of resultRows) {\n    const team_name = teamOf.get(r.driver_number);\n    if (!team_name) continue;\n    const t = teams.get(team_name) || { session_key, team_name, points: 0, best_position: r.position };\n    t.points += r.points ?? Math.max(0, 9 - r.position);\n    t.best_position = Math.min(t.best_position, r.position);\n    teams.set(team_name, t);\n  }\n}\n\nconst added = [];\nif (results.length && !session.has_results) added.push(`${results.length} results`);\nif (standings.length && !session.has_standings) added.push('standings');\nif (fastest.length && !session.has_lap) added.push('fastest lap');\nif (grid.length && !session.has_grid) added.push('starting grid');\nif (teams.size && !session.has_teams) added.push('sprint team points');\n\nreturn [{ json: {\n  drivers, results, standings, fastest, grid, teams: [...teams.values()],\n  saved: added.length > 0,\n  line: `${session.session_name} (${String(session.date_start).slice(0, 10)}): ${added.join(', ') || (results.length ? 'checked for changes' : 'nothing new published')}`,\n} }];"
+      }
+    },
+    {
+      "id": "5ed6246b-9cd7-5cc0-9196-6b873bf1cf00",
+      "name": "Save drivers",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        4400,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO drivers (`driver_number`, `year`, `first_name`, `last_name`, `team_name`)\nSELECT j.`driver_number`, j.`year`, j.`first_name`, j.`last_name`, j.`team_name`\nFROM JSON_TABLE($1, '$[*]' COLUMNS (\n    `driver_number` INT PATH '$.driver_number',\n    `year` SMALLINT PATH '$.year',\n    `first_name` VARCHAR(50) PATH '$.first_name',\n    `last_name` VARCHAR(50) PATH '$.last_name',\n    `team_name` VARCHAR(100) PATH '$.team_name'\n)) AS j\nON DUPLICATE KEY UPDATE `first_name` = COALESCE(j.`first_name`, drivers.`first_name`), `last_name` = COALESCE(j.`last_name`, drivers.`last_name`), `team_name` = COALESCE(j.`team_name`, drivers.`team_name`)",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($('Shape results').first().json.drivers) ] }}"
+        }
+      },
+      "credentials": {
+        "mySql": {
+          "id": null,
+          "name": "superbru_f1 MySQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "614d133c-cbbd-5d2f-8844-2a6f222936a8",
+      "name": "Clear removed results",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        4520,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "DELETE FROM session_results\nWHERE session_key = $1 AND JSON_LENGTH($2) > 0\n  AND driver_number NOT IN (\n    SELECT j.driver_number FROM JSON_TABLE($3, '$[*]' COLUMNS (driver_number INT PATH '$.driver_number')) AS j)",
+        "options": {
+          "queryReplacement": "={{ [ $('Pace').first().json.session_key, JSON.stringify($('Shape results').first().json.results), JSON.stringify($('Shape results').first().json.results) ] }}"
+        }
+      },
+      "credentials": {
+        "mySql": {
+          "id": null,
+          "name": "superbru_f1 MySQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "47b508de-535b-5729-9da2-9150bc54b890",
+      "name": "Save results",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        4620,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO session_results (`session_key`, `driver_number`, `year`, `position`, `duration_seconds`, `q1_seconds`, `q2_seconds`, `q3_seconds`)\nSELECT j.`session_key`, j.`driver_number`, j.`year`, j.`position`, j.`duration_seconds`, j.`q1_seconds`, j.`q2_seconds`, j.`q3_seconds`\nFROM JSON_TABLE($1, '$[*]' COLUMNS (\n    `session_key` INT PATH '$.session_key',\n    `driver_number` INT PATH '$.driver_number',\n    `year` SMALLINT PATH '$.year',\n    `position` INT PATH '$.position',\n    `duration_seconds` DECIMAL(10,3) PATH '$.duration_seconds',\n    `q1_seconds` DECIMAL(10,3) PATH '$.q1_seconds',\n    `q2_seconds` DECIMAL(10,3) PATH '$.q2_seconds',\n    `q3_seconds` DECIMAL(10,3) PATH '$.q3_seconds'\n)) AS j\nON DUPLICATE KEY UPDATE `session_key` = j.`session_key`, `driver_number` = j.`driver_number`, `year` = j.`year`, `position` = j.`position`, `duration_seconds` = j.`duration_seconds`, `q1_seconds` = j.`q1_seconds`, `q2_seconds` = j.`q2_seconds`, `q3_seconds` = j.`q3_seconds`",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($('Shape results').first().json.results) ] }}"
+        }
+      },
+      "credentials": {
+        "mySql": {
+          "id": null,
+          "name": "superbru_f1 MySQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "73bf9c8d-7cb9-5cdc-b3c2-e11cd2c5409b",
+      "name": "Save standings",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        4840,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO standings (`session_key`, `driver_number`, `year`, `position`, `points`)\nSELECT j.`session_key`, j.`driver_number`, j.`year`, j.`position`, j.`points`\nFROM JSON_TABLE($1, '$[*]' COLUMNS (\n    `session_key` INT PATH '$.session_key',\n    `driver_number` INT PATH '$.driver_number',\n    `year` SMALLINT PATH '$.year',\n    `position` INT PATH '$.position',\n    `points` INT PATH '$.points'\n)) AS j\nON DUPLICATE KEY UPDATE `session_key` = j.`session_key`, `driver_number` = j.`driver_number`, `year` = j.`year`, `position` = j.`position`, `points` = j.`points`",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($('Shape results').first().json.standings) ] }}"
+        }
+      },
+      "credentials": {
+        "mySql": {
+          "id": null,
+          "name": "superbru_f1 MySQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "f1fd7e4d-2fdc-56de-9370-8cd9bc68afc8",
+      "name": "Save fastest lap",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        5060,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO fastest_laps (`session_key`, `driver_number`, `year`, `lap_seconds`)\nSELECT j.`session_key`, j.`driver_number`, j.`year`, j.`lap_seconds`\nFROM JSON_TABLE($1, '$[*]' COLUMNS (\n    `session_key` INT PATH '$.session_key',\n    `driver_number` INT PATH '$.driver_number',\n    `year` SMALLINT PATH '$.year',\n    `lap_seconds` DECIMAL(10,3) PATH '$.lap_seconds'\n)) AS j\nON DUPLICATE KEY UPDATE `session_key` = j.`session_key`, `driver_number` = j.`driver_number`, `year` = j.`year`, `lap_seconds` = j.`lap_seconds`",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($('Shape results').first().json.fastest) ] }}"
+        }
+      },
+      "credentials": {
+        "mySql": {
+          "id": null,
+          "name": "superbru_f1 MySQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "b9c705ae-4859-519b-8b72-3b85b63d570c",
+      "name": "Save grid",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        5200,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO starting_grid (`session_key`, `driver_number`, `year`, `position`)\nSELECT j.`session_key`, j.`driver_number`, j.`year`, j.`position`\nFROM JSON_TABLE($1, '$[*]' COLUMNS (\n    `session_key` INT PATH '$.session_key',\n    `driver_number` INT PATH '$.driver_number',\n    `year` SMALLINT PATH '$.year',\n    `position` INT PATH '$.position'\n)) AS j\nON DUPLICATE KEY UPDATE `session_key` = j.`session_key`, `driver_number` = j.`driver_number`, `year` = j.`year`, `position` = j.`position`",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($('Shape results').first().json.grid) ] }}"
+        }
+      },
+      "credentials": {
+        "mySql": {
+          "id": null,
+          "name": "superbru_f1 MySQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "4197f41a-7a72-53f9-825b-ca45638ec7b9",
+      "name": "Save sprint teams",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        5340,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO sprint_teams (`session_key`, `team_name`, `points`, `best_position`)\nSELECT j.`session_key`, j.`team_name`, j.`points`, j.`best_position`\nFROM JSON_TABLE($1, '$[*]' COLUMNS (\n    `session_key` INT PATH '$.session_key',\n    `team_name` VARCHAR(100) PATH '$.team_name',\n    `points` DECIMAL(4,1) PATH '$.points',\n    `best_position` INT PATH '$.best_position'\n)) AS j\nON DUPLICATE KEY UPDATE `session_key` = j.`session_key`, `team_name` = j.`team_name`, `points` = j.`points`, `best_position` = j.`best_position`",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($('Shape results').first().json.teams) ] }}"
+        }
+      },
+      "credentials": {
+        "mySql": {
+          "id": null,
+          "name": "superbru_f1 MySQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "8da33565-9444-58d3-8a21-4d4496d3009a",
+      "name": "Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5480,
+        320
+      ],
+      "parameters": {
+        "jsCode": "const { line, saved } = $('Shape results').first().json;\nreturn [{ json: { line, saved } }];"
+      }
+    },
+    {
+      "id": "0a5eeeca-7978-5745-b35b-408537468e92",
+      "name": "Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2860,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const done = $input.all().map(i => i.json).filter(j => j.line);\nconst saved = done.filter(j => j.saved).length;\nreturn [{ json: {\n  message: done.length\n    ? `Import finished: new data for ${saved} of ${done.length} session(s)`\n    : 'Nothing new to import: everything finished so far is already saved',\n  sessions: done.map(j => j.line),\n} }];"
+      }
+    },
+    {
+      "id": "e2c1a923-af51-5165-86d8-07e173ab840b",
+      "name": "Reply now?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3080,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "3c2b35bb-3ea4-52db-8c41-4ef3e379e429",
+              "leftValue": "={{ $('Params').first().json.fromWebhook && $('Params').first().json.mode !== 'season' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "66fa2e83-7e07-5d03-a41d-b2c929748f4d",
+      "name": "Reply summary",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        3300,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($('Summary').first().json) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Race weekend schedule": {
+      "main": [
+        [
+          {
+            "node": "Params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Params": {
+      "main": [
+        [
+          {
+            "node": "Season import?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Season import?": {
+      "main": [
+        [
+          {
+            "node": "Reply started",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Get sessions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reply started": {
+      "main": [
+        [
+          {
+            "node": "Get sessions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get sessions": {
+      "main": [
+        [
+          {
+            "node": "Shape calendar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape calendar": {
+      "main": [
+        [
+          {
+            "node": "Save circuits",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save circuits": {
+      "main": [
+        [
+          {
+            "node": "Save meetings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save meetings": {
+      "main": [
+        [
+          {
+            "node": "Save sessions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save sessions": {
+      "main": [
+        [
+          {
+            "node": "Find missing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find missing": {
+      "main": [
+        [
+          {
+            "node": "To do",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "To do": {
+      "main": [
+        [
+          {
+            "node": "Anything to fetch?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to fetch?": {
+      "main": [
+        [
+          {
+            "node": "Loop sessions",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop sessions": {
+      "main": [
+        [
+          {
+            "node": "Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Pace",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pace": {
+      "main": [
+        [
+          {
+            "node": "Get results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get results": {
+      "main": [
+        [
+          {
+            "node": "Get drivers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get drivers": {
+      "main": [
+        [
+          {
+            "node": "Main qualifying?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Main qualifying?": {
+      "main": [
+        [
+          {
+            "node": "Get grid",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Race session?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get grid": {
+      "main": [
+        [
+          {
+            "node": "Race session?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Race session?": {
+      "main": [
+        [
+          {
+            "node": "Get standings",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Shape results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get standings": {
+      "main": [
+        [
+          {
+            "node": "Get laps",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get laps": {
+      "main": [
+        [
+          {
+            "node": "Shape results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape results": {
+      "main": [
+        [
+          {
+            "node": "Save drivers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save drivers": {
+      "main": [
+        [
+          {
+            "node": "Clear removed results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clear removed results": {
+      "main": [
+        [
+          {
+            "node": "Save results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save results": {
+      "main": [
+        [
+          {
+            "node": "Save standings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save standings": {
+      "main": [
+        [
+          {
+            "node": "Save fastest lap",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save fastest lap": {
+      "main": [
+        [
+          {
+            "node": "Save grid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save grid": {
+      "main": [
+        [
+          {
+            "node": "Save sprint teams",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save sprint teams": {
+      "main": [
+        [
+          {
+            "node": "Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report": {
+      "main": [
+        [
+          {
+            "node": "Loop sessions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summary": {
+      "main": [
+        [
+          {
+            "node": "Reply now?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reply now?": {
+      "main": [
+        [
+          {
+            "node": "Reply summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none"
+  }
+}

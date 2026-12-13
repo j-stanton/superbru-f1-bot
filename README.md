@@ -1,7 +1,8 @@
 # 🏎️ Superbru F1 Agent
 
-An AI-powered bot that generates F1 predictions using race data stored in a local
-MySQL database and an LLM via OpenRouter.
+An AI-powered bot that generates F1 predictions from race data in a MySQL database
+(running in Docker) using an LLM via OpenRouter. You lock one prediction in as your
+picks each weekend and see how they scored.
 
 > **Unofficial hobby project.** Not affiliated with or endorsed by Superbru,
 > OpenF1, OpenRouter or Formula 1. Predictions come from an LLM and are for fun —
@@ -9,19 +10,51 @@ MySQL database and an LLM via OpenRouter.
 
 ## How It Works
 
-1. **Reads F1 data from a local MySQL database** — race weekend, practice/qualifying
-   results, historical results at the circuit, recent-form results, and championship
-   standings. The database is kept up to date by separate import commands (see
-   below) rather than by hitting the OpenF1 API live on every run, which makes
-   prediction runs fast and reliable.
+1. **Import** — scripts pull sessions, results, championship standings, starting
+   grids and fastest laps from OpenF1 into MySQL.
+2. **Predict** — the app sends the weekend's data to an OpenRouter model and gets
+   back pole position, top 10 and fastest lap. Every prediction is saved.
+3. **Lock in** — choose one saved prediction as your picks for the weekend.
+4. **Score** — once results are imported, *My Picks* compares them.
 
-2. **AI Prediction** via OpenRouter LLM:
-   - Sends all the gathered data to the model
-   - Gets back: pole position, top 10, fastest lap
+---
+
+## Run with Docker
+
+Fill in `.env` first (`cp .env.example .env`). This runs the dashboard on
+http://localhost:3001 and syncs results every hour, using the MySQL already
+listening on your machine's port 3306 (create its database as in *Setup* below):
+
+```bash
+docker compose up -d --build
+```
+
+No MySQL yet? This runs one too, with the tables already created:
+
+```bash
+docker compose -f compose.yaml -f compose.db.yaml up -d --build
+```
+
+Import a season, or generate a prediction from the command line:
+
+```bash
+docker compose run --rm app node scripts/importSeason.js 2026
+```
+
+```bash
+docker compose run --rm app node index.js
+```
+
+Stop everything with `docker compose down`. Re-run with `--build` after changing
+code. The `sync` service replaces the cron jobs described under *Usage*. On
+Linux, a MySQL bound to `127.0.0.1` can't be reached from a container; use
+`compose.db.yaml`.
 
 ---
 
 ## Setup
+
+Requires Node 22.12+ and Docker.
 
 ### 1. Install dependencies
 
@@ -29,108 +62,120 @@ MySQL database and an LLM via OpenRouter.
 npm install
 ```
 
-### 2. Set up the database
-
-Requires Node 18+ and MySQL 8+. Create the database, an app user, and load the
-schema (edit the password in `db/setup.sql` first, then run from the repo root):
-
 ```bash
-mysql -u root -p < db/setup.sql
+npm --prefix frontend install
 ```
 
-This creates the tables described in `db/schema.sql`:
-`circuits`, `meetings`, `sessions`, `drivers`, `session_results`, `standings`.
+### 2. Set up the database
+
+Start MySQL in Docker if you don't have it already:
+
+```bash
+docker run -d --name mysql --restart unless-stopped -p 127.0.0.1:3306:3306 -e MYSQL_ROOT_PASSWORD=choose_a_root_password -v mysql_data:/var/lib/mysql mysql:8.4
+```
+
+Edit the app password in `db/setup.sql`, then create the database and tables. The
+commands use the root password the container was started with:
+
+```bash
+docker exec -i mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot' < db/setup.sql
+```
+
+```bash
+docker exec -i mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot superbru_f1' < db/schema.sql
+```
+
+`schema.sql` is safe to re-run; do so after updating to add any new tables.
 
 ### 3. Configure credentials
-
-Copy the example file and fill in your OpenRouter key and the DB password you
-set in `db/setup.sql`:
 
 ```bash
 cp .env.example .env
 ```
 
-Get your OpenRouter key at: https://openrouter.ai
+Fill in your [OpenRouter](https://openrouter.ai) key and the database password.
 
-### 4. Backfill the season data
-
-Run the once-off importer to pull everything completed so far this season from
-OpenF1 into MySQL:
+### 4. Backfill the season
 
 ```bash
 node scripts/importSeason.js 2026
 ```
 
-You can also run it for previous years so circuit-history comparisons have data to
-work with:
-
-```bash
-node scripts/importSeason.js 2025
-node scripts/importSeason.js 2024
-```
-
-This is rate-limited by OpenF1 (one request every ~600ms with backoff on 429s), so
-a full-season backfill can take a while — let it run to completion.
+Run it for earlier years too so circuit history has data. OpenF1 is rate limited,
+so a full season takes several minutes.
 
 ---
 
 ## Usage
 
-### Generate predictions (reads only from the local database — no live API calls)
+### Dashboard
+
 ```bash
-node index.js --dry-run
+npm run dev          # API on :3001 + Vite dev server on :5173
 ```
 
-### Verbose mode (see all loaded data + the LLM prompt)
+For a production-style run: `npm run build && npm run preview`.
+
+The API has no login and only accepts connections from this machine. Setting
+`BIND_HOST=0.0.0.0` opens it to your network, where anyone could use your
+OpenRouter key through it.
+
+- **Predict** — generate predictions, then **Lock in as my picks**. On sprint
+  weekends there is also a sprint team pick that can be locked on its own. Picks
+  can be swapped until their race starts; picks first locked after that are shown
+  but not counted in the season total.
+- **My Picks** — your picks next to the actual results. **Import results** fetches
+  a weekend that hasn't been imported yet.
+- **Import** — sync recent results, one weekend or a whole season, with progress.
+
+### Scoring
+
+Follows Superbru's F1 predictor rules (values are in `src/scoring.js`):
+
+| Pick | Points |
+|------|--------|
+| Each picked driver who finishes in the top 10, any position | 1 |
+| Exact position on the podium (bonus) | 1 |
+| Exact position 4th–10th (bonus) | 0.5 |
+| All three podium finishers, any order (bonus) | 2 |
+| Pole: the driver who starts at the front of the grid | 1 |
+| Fastest lap | 1 |
+| Sprint: team scoring the most points (tie: highest finisher) | 3 |
+| Early Bru Point: locked before qualifying and not changed after | 2 |
+
+The early bonus is judged by when you locked picks **here**, not on Superbru.
+Superbru's default picks for missed weekends are not implemented.
+
+Penalties can change results, so the import keeps re-checking a weekend's race
+and grid until the next race weekend starts.
+
+### Command line
+
 ```bash
-VERBOSE=true node index.js --dry-run
+node index.js --dry-run              # generate and save a prediction
+```
+
+```bash
+VERBOSE=true node index.js --dry-run # also print the data and LLM prompt
 ```
 
 ### Keeping the database up to date
 
-After each practice session, qualifying, or the race itself wraps up, run:
+After a practice session, qualifying or race wraps up:
 
 ```bash
 node scripts/syncResults.js
 ```
 
-It finds the current race weekend, saves results for any session that has ended but
-isn't in the database yet, and — if a race just finished — also saves a championship
-standings snapshot. It's idempotent, so running it again when there's nothing new is
-a harmless no-op.
-
-`npm run import-season -- <year>` and `npm run sync` are also available as shortcuts
-for the two scripts above.
-
-### Web dashboard (optional)
-
-A Vue frontend and Express API let you browse saved data, trigger imports and
-generate predictions from the browser.
+To run it automatically, add it with `crontab -e`. Penalties can change results
+midweek, so this also runs daily from Tuesday to Thursday:
 
 ```bash
-npm --prefix frontend install
-npm run dev          # API on :3001 + Vite dev server with hot reload
+0 * * * 5,6,0,1 cd /path/to/superbru-f1-bot && node scripts/syncResults.js >> /tmp/f1sync.log 2>&1
+0 6 * * 2,3,4   cd /path/to/superbru-f1-bot && node scripts/syncResults.js >> /tmp/f1sync.log 2>&1
 ```
 
-For a production-style run: `npm run build && npm run preview`.
-
----
-
-## Scheduling
-
-### Mac/Linux (cron)
-Sync after each session and generate predictions before the race, e.g.:
-```bash
-crontab -e
-# Sync results every hour during a race weekend:
-0 * * * 5,6,0 cd /path/to/superbru-f1-bot && node scripts/syncResults.js >> /tmp/f1sync.log 2>&1
-# Generate predictions Saturday morning:
-0 9 * * 6 cd /path/to/superbru-f1-bot && node index.js --dry-run >> /tmp/f1agent.log 2>&1
-```
-
-### Windows (Task Scheduler)
-Create tasks that run `node scripts/syncResults.js` and `node index.js --dry-run` in
-the project directory on the relevant days.
+`npm run sync` and `npm run import-season -- <year>` are shortcuts.
 
 ---
 
@@ -138,24 +183,26 @@ the project directory on the relevant days.
 
 ```
 superbru-f1-bot/
-├── index.js                  # Main runner — generates and displays predictions
+├── index.js                  # Command-line prediction run
 ├── db/
-│   ├── schema.sql            # Table definitions
-│   └── setup.sql             # One-off: create DB, user, load schema
+│   ├── setup.sql             # One-off: create database and user
+│   └── schema.sql            # Table definitions
 ├── scripts/
-│   ├── importSeason.js       # Once-off / backfill importer (node scripts/importSeason.js [year])
-│   └── syncResults.js        # Run after each session finishes — saves what's new
+│   ├── importSeason.js       # Backfill a season
+│   └── syncResults.js        # Save what has finished recently
+├── n8n/                      # n8n version of the import — not used yet
 ├── src/
 │   ├── db.js                 # MySQL connection pool + query helper
 │   ├── dateUtils.js          # UTC-safe MySQL <-> ISO timestamp conversion
-│   ├── openf1Client.js       # Rate-limited OpenF1 API client (used by the import scripts only)
-│   ├── importHelpers.js      # Shared upsert logic for the import scripts
-│   ├── f1Data.js             # Reads race-weekend data from MySQL for prediction runs
+│   ├── f1Data.js             # Reads race-weekend data for prediction runs
+│   ├── openf1Client.js       # Rate-limited OpenF1 API client
+│   ├── importHelpers.js      # The import pipeline
 │   ├── predictor.js          # OpenRouter LLM prediction engine
-│   └── server.js             # Express API used by the web dashboard
+│   ├── picks.js              # Saved predictions, locked picks, scored weekends
+│   ├── scoring.js            # Name matching and points rules
+│   └── server.js             # Express API used by the dashboard
 ├── frontend/                 # Vue 3 + Vite dashboard
-├── .env.example              # Template for your local .env (never commit .env!)
-└── package.json
+└── .env.example              # Template for your local .env (never commit .env!)
 ```
 
 ---
@@ -163,19 +210,17 @@ superbru-f1-bot/
 ## Troubleshooting
 
 **"No race sessions found for `<year>` in the local database"**
-→ Run `node scripts/importSeason.js <year>` first to backfill that season.
+→ Run `node scripts/importSeason.js <year>`.
 
-**"Access denied for user '...'@'localhost'"**
-→ Check `DB_USER` / `DB_PASSWORD` / `DB_NAME` in `.env` match the user created by
-`db/setup.sql`.
+**"Access denied for user ..."**
+→ Check `DB_USER` / `DB_PASSWORD` / `DB_NAME` in `.env` match `db/setup.sql`.
 
-**"OpenRouter API error"**
-→ Check your API key and that you have credits. Visit https://openrouter.ai/account.
+**"OpenRouter API error" or "Empty response from LLM"**
+→ Check your key and credits. Free models vary a lot; try again or set a specific
+model.
 
 **Predictions are missing practice/qualifying/historical data**
-→ That data only appears once it's been saved. Run `node scripts/syncResults.js`
-after each session completes, and `node scripts/importSeason.js <year>` for
-previous seasons to populate circuit-history comparisons.
+→ Run a sync, or import earlier seasons for circuit history.
 
 ---
 

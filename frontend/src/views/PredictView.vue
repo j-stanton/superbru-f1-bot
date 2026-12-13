@@ -1,28 +1,95 @@
 <script setup>
-import { ref } from 'vue'
+import { ref, computed, watch } from 'vue'
 import WeekendSelector from '../components/WeekendSelector.vue'
 import PredictionCard from '../components/PredictionCard.vue'
-import { generatePrediction } from '../api.js'
+import { generatePrediction, getPredictions, lockPicks, lockSprintPick } from '../api.js'
 
 const selectedMeetingKey = ref(null)
-const prediction = ref(null)
+const weekend    = ref(null)
+const saved      = ref([])      // every prediction generated for this weekend
+const selectedId = ref(null)
+const lockedId   = ref(null)
+const sprint     = ref(null)    // { teams, lockedTeam } on sprint weekends
+const sprintTeam = ref(null)
 const loading    = ref(false)
+const locking    = ref(false)
 const error      = ref(null)
+const lockError  = ref(null)
+
+const selected = computed(() => saved.value.find(p => p.id === selectedId.value) || null)
+
+// Until a sprint pick is locked, follow the prediction being looked at.
+watch(selectedId, () => {
+  if (sprint.value && !sprint.value.lockedTeam && selected.value?.sprintTeam) {
+    sprintTeam.value = selected.value.sprintTeam
+  }
+})
+
+const label = (p) =>
+  `${new Date(p.createdAt).toLocaleString()} · ${p.model}${p.id === lockedId.value ? ' · locked in' : ''}`
+
+async function loadSaved(meetingKey, showId = null) {
+  const result = await getPredictions(meetingKey)
+  if (meetingKey !== selectedMeetingKey.value) return
+  weekend.value    = result.weekend
+  saved.value      = result.predictions
+  lockedId.value   = result.lockedPredictionId
+  selectedId.value = showId ?? result.lockedPredictionId ?? result.predictions[0]?.id ?? null
+  sprint.value     = result.sprint
+  sprintTeam.value = result.sprint?.lockedTeam ?? selected.value?.sprintTeam ?? null
+}
+
+watch(selectedMeetingKey, async (meetingKey) => {
+  saved.value = []
+  selectedId.value = lockedId.value = weekend.value = null
+  sprint.value = sprintTeam.value = null
+  error.value = lockError.value = null
+  if (!meetingKey) return
+  try {
+    await loadSaved(meetingKey)
+  } catch (e) {
+    error.value = e.message
+  }
+})
 
 async function predict() {
-  if (!selectedMeetingKey.value) return
-  loading.value  = true
-  error.value    = null
-  prediction.value = null
+  const meetingKey = selectedMeetingKey.value
+  if (!meetingKey) return
+  loading.value = true
+  error.value = lockError.value = null
 
   try {
-    const result = await generatePrediction(selectedMeetingKey.value)
-    if (result.error) throw new Error(result.error)
-    prediction.value = result
+    const result = await generatePrediction(meetingKey)
+    await loadSaved(meetingKey, result.predictionId)
   } catch (e) {
     error.value = e.message
   } finally {
     loading.value = false
+  }
+}
+
+async function lock() {
+  locking.value = true
+  lockError.value = null
+  try {
+    await lockPicks(selectedId.value)
+    await loadSaved(selectedMeetingKey.value, selectedId.value)
+  } catch (e) {
+    lockError.value = e.message
+  } finally {
+    locking.value = false
+  }
+}
+async function lockSprint() {
+  locking.value = true
+  lockError.value = null
+  try {
+    await lockSprintPick(selectedMeetingKey.value, sprintTeam.value)
+    sprint.value = { ...sprint.value, lockedTeam: sprintTeam.value }
+  } catch (e) {
+    lockError.value = e.message
+  } finally {
+    locking.value = false
   }
 }
 </script>
@@ -49,6 +116,22 @@ async function predict() {
     </div>
 
     <div class="view__content">
+      <!-- Sprint pick: lockable on its own -->
+      <div v-if="sprint && !loading" class="lock-bar f1-panel">
+        <label class="lock-bar__pick">
+          <span class="f1-label">Sprint race: team to score the most points</span>
+          <select v-model="sprintTeam">
+            <option :value="null" disabled>Choose a team</option>
+            <option v-for="t in sprint.teams" :key="t" :value="t">{{ t }}</option>
+          </select>
+        </label>
+        <span v-if="sprintTeam && sprintTeam === sprint.lockedTeam" class="lock-bar__locked">✓ Your sprint pick</span>
+        <button v-else class="f1-btn" :disabled="!sprintTeam || locking" @click="lockSprint">
+          {{ sprint.lockedTeam ? 'Replace sprint pick' : 'Lock sprint pick' }}
+        </button>
+      </div>
+      <p v-if="lockError" class="lock-error">{{ lockError }}</p>
+
       <!-- Loading state -->
       <div v-if="loading" class="state-block">
         <div class="loading-bar">
@@ -64,18 +147,28 @@ async function predict() {
       </div>
 
       <!-- Empty state -->
-      <div v-else-if="!prediction" class="state-block empty-block">
+      <div v-else-if="!selected" class="state-block empty-block">
         <div class="empty-block__stripe"></div>
         <p class="empty-block__text">Select a race weekend and click<br><strong>Generate Prediction</strong></p>
         <p class="empty-block__note">Weekends with a green indicator have data imported.</p>
       </div>
 
       <!-- Result -->
-      <PredictionCard
-        v-else
-        :weekend="prediction.weekend"
-        :predictions="prediction.predictions"
-      />
+      <template v-else>
+        <div class="lock-bar f1-panel">
+          <label class="lock-bar__pick">
+            <span class="f1-label">Saved predictions</span>
+            <select v-model="selectedId" @change="lockError = null">
+              <option v-for="p in saved" :key="p.id" :value="p.id">{{ label(p) }}</option>
+            </select>
+          </label>
+          <span v-if="selectedId === lockedId" class="lock-bar__locked">✓ Your picks for this weekend</span>
+          <button v-else class="f1-btn" :disabled="locking" @click="lock">
+            {{ locking ? 'Locking...' : lockedId ? 'Replace my picks' : 'Lock in as my picks' }}
+          </button>
+        </div>
+        <PredictionCard :weekend="weekend" :predictions="selected" />
+      </template>
     </div>
   </div>
 </template>
@@ -119,6 +212,41 @@ async function predict() {
   justify-content: center;
   padding: 14px;
   font-size: 0.9rem;
+}
+
+/* Lock in */
+.lock-bar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+.lock-bar__pick {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 220px;
+}
+
+.lock-bar__pick select {
+  padding: 10px 12px;
+  font-size: 0.85rem;
+}
+
+.lock-bar__locked {
+  color: var(--f1-white);
+  font-weight: 600;
+}
+
+.lock-error {
+  color: var(--f1-red);
+  font-size: 0.85rem;
+  margin-bottom: 16px;
 }
 
 /* Loading */

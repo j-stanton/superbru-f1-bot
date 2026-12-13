@@ -1,13 +1,11 @@
 // src/f1Data.js
 // Reads F1 data from the local MySQL store instead of calling OpenF1 live.
-// The store is populated by scripts/importSeason.js (once-off backfill) and
-// scripts/syncResults.js (run after each practice/qualifying/race completes).
-//
-// The exported shape of collectRaceWeekendData() is unchanged from the old
-// API-driven version, so predictor.js / index.js need no changes.
+// The store is populated by scripts/importSeason.js (backfill) and
+// scripts/syncResults.js (run after sessions complete).
 
 import { query } from './db.js';
 import { fromMysqlDateTime } from './dateUtils.js';
+import { getTeams } from './picks.js';
 
 function formatTime(seconds) {
   if (seconds == null) return 'N/A';
@@ -64,7 +62,7 @@ export async function getCurrentRaceWeekend() {
             c.short_name AS circuit_name, c.location, c.country_name
      FROM sessions s
      JOIN circuits c ON c.circuit_key = s.circuit_key
-     WHERE s.session_type = 'Race' AND s.year = ?
+     WHERE s.session_name = 'Race' AND s.year = ?
      ORDER BY s.date_start ASC`,
     [year]
   );
@@ -96,7 +94,7 @@ async function getRaceWeekendByKey(meetingKey) {
             c.short_name AS circuit_name, c.location, c.country_name
      FROM sessions s
      JOIN circuits c ON c.circuit_key = s.circuit_key
-     WHERE s.session_type = 'Race' AND s.meeting_key = ?
+     WHERE s.session_name = 'Race' AND s.meeting_key = ?
      LIMIT 1`,
     [meetingKey]
   );
@@ -332,5 +330,11 @@ export async function collectRaceWeekendData(meetingKey = null) {
   console.log(`   ✅ Recent races: ${recentRaces.length} found`);
   console.log(`   ✅ Season standings: ${standings.length} drivers`);
 
-  return { weekend, allPracticeSessions, qualifyingResult, historicalRaces, recentRaces, standings };
+  const sprint = await query(
+    "SELECT 1 FROM sessions WHERE meeting_key = ? AND session_name = 'Sprint' LIMIT 1",
+    [weekend.meetingKey]
+  );
+  const sprintTeams = sprint.length ? await getTeams(weekend.year) : null;
+
+  return { weekend, allPracticeSessions, qualifyingResult, historicalRaces, recentRaces, standings, sprintTeams };
 }

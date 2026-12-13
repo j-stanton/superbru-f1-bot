@@ -70,7 +70,7 @@ function runSeasonImport() {
       <div class="import-section__header">
         <div class="section-title-group">
           <span class="f1-section-title">Sync Current Weekend</span>
-          <span class="section-desc">Fetch the latest session results for the current race weekend from OpenF1.</span>
+          <span class="section-desc">Fetch any session results from the last two weeks that are missing, and re-check ones penalties can still change.</span>
         </div>
         <button
           class="f1-btn"

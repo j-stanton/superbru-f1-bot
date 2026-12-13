@@ -4,6 +4,7 @@ defineEmits(['navigate'])
 
 const tabs = [
   { id: 'predict', label: 'Predict' },
+  { id: 'picks',   label: 'My Picks' },
   { id: 'data',    label: 'Data' },
   { id: 'import',  label: 'Import' },
 ]

@@ -1,0 +1,20 @@
+# n8n for the F1 import workflow. Skip this if you already run n8n in Docker.
+#   docker compose -f n8n/compose.yaml up -d      → http://localhost:5678
+name: superbru-f1
+
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:2.9.4
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      GENERIC_TIMEZONE: ${TZ:-UTC}
+      TZ: ${TZ:-UTC}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # reach MySQL published on your machine
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+volumes:
+  n8n_data:
